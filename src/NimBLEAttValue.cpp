@@ -61,13 +61,17 @@ static const char* LOG_TAG = "NimBLEAttValue";
 ble_npl_mutex      NimBLEAttValue::Lock::m_mutex{};
 std::atomic<bool>  NimBLEAttValue::Lock::m_initialized{false};
 std::atomic<int>   NimBLEAttValue::Lock::m_activeCount{0};
+uint8_t            NimBLEAttValue::EMPTY_VALUE{0};
 
 // Default constructor implementation.
 NimBLEAttValue::NimBLEAttValue(uint16_t init_len, uint16_t max_len)
-    : m_attr_value{static_cast<uint8_t*>(calloc(init_len + 1, 1))},
+    : m_attr_value{std::min<uint16_t>(init_len, std::min<uint16_t>(BLE_ATT_ATTR_MAX_LEN, max_len)) > 0
+                       ? static_cast<uint8_t*>(calloc(
+                             std::min<uint16_t>(init_len, std::min<uint16_t>(BLE_ATT_ATTR_MAX_LEN, max_len)) + 1, 1))
+                       : &EMPTY_VALUE},
       m_attr_max_len{std::min<uint16_t>(BLE_ATT_ATTR_MAX_LEN, max_len)},
       m_attr_len{},
-      m_capacity{init_len}
+      m_capacity{std::min<uint16_t>(init_len, m_attr_max_len)}
 # if MYNEWT_VAL(NIMBLE_CPP_ATT_VALUE_TIMESTAMP_ENABLED)
       ,
       m_timestamp{}
@@ -75,23 +79,30 @@ NimBLEAttValue::NimBLEAttValue(uint16_t init_len, uint16_t max_len)
 {
     NIMBLE_CPP_DEBUG_ASSERT(m_attr_value);
     if (m_attr_value == nullptr) {
+        // Keep max_len so the object can still allocate later; callers detect the failure by size() != requested len.
         NIMBLE_LOGE(LOG_TAG, "Failed to allocate value buffer");
-        m_attr_len     = 0;
-        m_capacity     = 0;
-        m_attr_max_len = 0;
+        m_attr_value = &EMPTY_VALUE;
+        m_capacity   = 0;
     }
 }
 
 // Value constructor implementation.
 NimBLEAttValue::NimBLEAttValue(const uint8_t* value, uint16_t len, uint16_t max_len)
-    : NimBLEAttValue(len > std::min<uint16_t>(max_len, BLE_ATT_ATTR_MAX_LEN) ? 0 : len, max_len) {
+    : NimBLEAttValue((value == nullptr || len > std::min<uint16_t>(max_len, BLE_ATT_ATTR_MAX_LEN)) ? 0 : len, max_len) {
+    if (value == nullptr) {
+        if (len > 0) {
+            NIMBLE_LOGE(LOG_TAG, "value is null, len=%u", len);
+        }
+        return;
+    }
+
     // Same behavior as append(): a value larger than max_len is rejected, leaving the value empty.
     if (len > m_attr_max_len) {
         NIMBLE_LOGE(LOG_TAG, "val > max, len=%u, max=%u", len, m_attr_max_len);
         return;
     }
 
-    if (m_attr_value != nullptr && len > 0) {
+    if (len > 0 && m_capacity >= len) {
         memcpy(m_attr_value, value, len);
         m_attr_len = len;
     }
@@ -99,24 +110,22 @@ NimBLEAttValue::NimBLEAttValue(const uint8_t* value, uint16_t len, uint16_t max_
 
 // Destructor implementation.
 NimBLEAttValue::~NimBLEAttValue() {
-    if (m_attr_value != nullptr) {
-        free(m_attr_value);
-    }
+    free(ownedBuffer());
 }
 
 // Move assignment operator implementation.
 NimBLEAttValue& NimBLEAttValue::operator=(NimBLEAttValue&& source) {
     if (this != &source) {
         Lock lock;
-        free(m_attr_value);
+        free(ownedBuffer());
         m_attr_value   = source.m_attr_value;
         m_attr_max_len = source.m_attr_max_len;
         m_attr_len     = source.m_attr_len;
         m_capacity     = source.m_capacity;
         setTimeStamp(source.getTimeStamp());
-        source.m_attr_value = nullptr;
-        source.m_attr_len     = 0;
-        source.m_capacity     = 0;
+        source.m_attr_value = &EMPTY_VALUE;
+        source.m_attr_len   = 0;
+        source.m_capacity   = 0;
         source.setTimeStamp(0);
     }
 
@@ -133,8 +142,22 @@ NimBLEAttValue& NimBLEAttValue::operator=(const NimBLEAttValue& source) {
 
 // Copy all the data from the source object to this object, including allocated space.
 bool NimBLEAttValue::deepCopy(const NimBLEAttValue& source) {
-    Lock     lock;
-    uint8_t* res = static_cast<uint8_t*>(realloc(m_attr_value, source.m_capacity + 1));
+    if (this == &source) {
+        return true; // Self-copy; reallocating would leave an aliased, uninitialized buffer when source is EMPTY_VALUE.
+    }
+
+    Lock lock;
+    if (source.m_capacity == 0) {
+        free(ownedBuffer());
+        m_attr_value   = &EMPTY_VALUE;
+        m_attr_max_len = source.m_attr_max_len;
+        m_attr_len     = 0;
+        m_capacity     = 0;
+        setTimeStamp(source.getTimeStamp());
+        return true;
+    }
+
+    uint8_t* res = static_cast<uint8_t*>(realloc(ownedBuffer(), source.m_capacity + 1));
     NIMBLE_CPP_DEBUG_ASSERT(res);
     if (res == nullptr) {
         NIMBLE_LOGE(LOG_TAG, "Failed to realloc deepCopy");
@@ -153,16 +176,18 @@ bool NimBLEAttValue::deepCopy(const NimBLEAttValue& source) {
 // Set the value of the attribute.
 bool NimBLEAttValue::setValue(const uint8_t* value, uint16_t len) {
     Lock lock;
-    m_attr_len      = 0;    // Just set the value length to 0 and append instead of repeating code.
-    m_attr_value[0] = '\0'; // Set the first byte to 0 incase the len of the new value is 0.
+    m_attr_len = 0; // Just set the value length to 0 and append instead of repeating code.
     append(value, len);
-    return memcmp(m_attr_value, value, len) == 0 && m_attr_len == len;
+    if (m_attr_len == 0 && m_attr_value != &EMPTY_VALUE) {
+        m_attr_value[0] = '\0'; // Empty or rejected value: keep the first byte a terminator.
+    }
+    return m_attr_len == len;
 }
 
 // Append the new data, allocate as necessary.
 NimBLEAttValue& NimBLEAttValue::append(const uint8_t* value, uint16_t len) {
     Lock lock;
-    if (len == 0) {
+    if (len == 0 || value == nullptr) {
         return *this;
     }
 
@@ -175,7 +200,15 @@ NimBLEAttValue& NimBLEAttValue::append(const uint8_t* value, uint16_t len) {
     uint16_t new_len = m_attr_len + len;
     bool     grow    = new_len > m_capacity;
     if (grow) {
-        res = static_cast<uint8_t*>(realloc(m_attr_value, (new_len + 1)));
+        const auto val_addr   = reinterpret_cast<std::uintptr_t>(value);
+        const auto buf_addr   = reinterpret_cast<std::uintptr_t>(m_attr_value);
+        const bool is_aliased = ownedBuffer() != nullptr && val_addr >= buf_addr && val_addr < buf_addr + m_capacity;
+        const size_t alias_offset = is_aliased ? static_cast<size_t>(val_addr - buf_addr) : 0;
+
+        res = static_cast<uint8_t*>(realloc(ownedBuffer(), (new_len + 1)));
+        if (res != nullptr && is_aliased) {
+            value = res + alias_offset;
+        }
     }
     NIMBLE_CPP_DEBUG_ASSERT(res);
     if (res == nullptr) {
@@ -193,7 +226,7 @@ NimBLEAttValue& NimBLEAttValue::append(const uint8_t* value, uint16_t len) {
     time_t t = 0;
 # endif
 
-    memcpy(res + m_attr_len, value, len);
+    memmove(res + m_attr_len, value, len);
     m_attr_value             = res;
     m_attr_len               = new_len;
     m_attr_value[m_attr_len] = '\0';
