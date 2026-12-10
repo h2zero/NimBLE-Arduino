@@ -70,6 +70,7 @@ class NimBLEAdvertisementData {
   private:
     friend class NimBLEAdvertising;
 
+    void                 removeNames();
     bool                 setServices(bool complete, uint8_t size, const std::vector<NimBLEUUID>& v_uuid);
     std::vector<uint8_t> m_payload{};
 }; // NimBLEAdvertisementData
