@@ -245,15 +245,22 @@ const NimBLERemoteService* NimBLERemoteCharacteristic::getRemoteService() const 
 bool NimBLERemoteCharacteristic::setNotify(uint16_t val, notify_callback notifyCallback, bool response) const {
     NIMBLE_LOGD(LOG_TAG, ">> setNotify()");
 
-    m_notifyCallback             = notifyCallback;
     NimBLERemoteDescriptor* desc = getDescriptor(NimBLEUUID((uint16_t)0x2902));
     if (desc == nullptr) {
         NIMBLE_LOGW(LOG_TAG, "<< setNotify(): Callback set, CCCD not found");
+        m_notifyCallback = nullptr;
         return true;
     }
 
+    notify_callback previous = m_notifyCallback;
+    m_notifyCallback = notifyCallback;
+
     NIMBLE_LOGD(LOG_TAG, "<< setNotify()");
-    return desc->writeValue(reinterpret_cast<uint8_t*>(&val), 2, response);
+    if (!desc->writeValue(reinterpret_cast<uint8_t*>(&val), 2, response)) {
+        m_notifyCallback = previous;  // restore on failure
+        return false;
+    }
+    return true;
 } // setNotify
 
 /**
