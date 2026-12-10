@@ -316,6 +316,23 @@ bool NimBLEAdvertisementData::setURI(const std::string& uri) {
     return addData(data, length);
 } // setURI
 
+// A legacy payload may already contain either or both Local Name types.
+void NimBLEAdvertisementData::removeNames() {
+    for (size_t pos = 0; pos + 1 < m_payload.size();) {
+        const size_t fieldSize = 1U + m_payload[pos];
+        if (fieldSize < 2 || fieldSize > m_payload.size() - pos) {
+            break;
+        }
+
+        const uint8_t type = m_payload[pos + 1];
+        if (type == BLE_HS_ADV_TYPE_COMP_NAME || type == BLE_HS_ADV_TYPE_INCOMP_NAME) {
+            m_payload.erase(m_payload.begin() + pos, m_payload.begin() + pos + fieldSize);
+        } else {
+            pos += fieldSize;
+        }
+    }
+}
+
 /**
  * @brief Set the complete name of this device.
  * @param [in] name The name to advertise.
@@ -331,11 +348,19 @@ bool NimBLEAdvertisementData::setName(const std::string& name, bool isComplete) 
     }
 
     uint8_t data[BLE_HS_ADV_MAX_SZ];
-    uint8_t length = 2 + std::min<uint8_t>(name.length(), BLE_HS_ADV_MAX_FIELD_SZ);
+    uint8_t length = 2 + std::min<size_t>(name.length(), BLE_HS_ADV_MAX_FIELD_SZ);
     data[0]        = length - 1;
     data[1]        = isComplete ? BLE_HS_ADV_TYPE_COMP_NAME : BLE_HS_ADV_TYPE_INCOMP_NAME;
-    memcpy(&data[2], name.c_str(), std::min<uint8_t>(name.length(), BLE_HS_ADV_MAX_FIELD_SZ));
-    return addData(data, length);
+    memcpy(&data[2], name.data(), length - 2);
+
+    NimBLEAdvertisementData replacement = *this;
+    replacement.removeNames();
+    if (!replacement.addData(data, length)) {
+        return false;
+    }
+
+    m_payload.swap(replacement.m_payload);
+    return true;
 } // setName
 
 /**

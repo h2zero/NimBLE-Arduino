@@ -518,6 +518,7 @@ bool NimBLEAdvertising::addTxPower() {
  */
 bool NimBLEAdvertising::setName(const std::string& name) {
     if (m_scanResp && m_scanData.setName(name)) {
+        m_advData.removeNames();
         m_advDataSet = false;
         return true;
     }
@@ -525,6 +526,8 @@ bool NimBLEAdvertising::setName(const std::string& name) {
     if (!m_advData.setName(name)) {
         return false;
     }
+
+    m_scanData.removeNames();
 
     m_advDataSet = false;
     return true;
