@@ -125,6 +125,11 @@ void NimBLEBeacon::setMinor(uint16_t minor) {
 void NimBLEBeacon::setProximityUUID(const NimBLEUUID& uuid) {
     NimBLEUUID temp_uuid = uuid;
     temp_uuid.to128();
+    if (temp_uuid.bitSize() != BLE_UUID_TYPE_128) {
+        NIMBLE_LOGE(LOG_TAG, "Invalid proximity UUID");
+        return;
+    }
+
     temp_uuid.reverseByteOrder();
     memcpy(m_beaconData.proximityUUID, temp_uuid.getValue(), 16);
 } // setProximityUUID
