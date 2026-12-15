@@ -223,8 +223,10 @@ bool NimBLEAdvertisementData::removeServiceUUID(const NimBLEUUID& serviceUUID) {
         return true;
     }
 
-    int uuidLoc = -1;
-    for (size_t i = dataLoc + 2; i < m_payload.size(); i += bytes) {
+    // Only search the uuids of this field, not the data that follows it.
+    int    uuidLoc  = -1;
+    size_t fieldEnd = std::min<size_t>(dataLoc + 1 + m_payload[dataLoc], m_payload.size());
+    for (size_t i = dataLoc + 2; i + bytes <= fieldEnd; i += bytes) {
         if (memcmp(&m_payload[i], serviceUUID.getValue(), bytes) == 0) {
             uuidLoc = i;
             break;
