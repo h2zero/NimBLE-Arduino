@@ -23,6 +23,7 @@
 # include "NimBLELog.h"
 
 # include <climits>
+# include <cstring>
 
 static const char* LOG_TAG = "NimBLEAdvertisedDevice";
 
@@ -286,14 +287,16 @@ NimBLEAddress NimBLEAdvertisedDevice::getTargetAddress(uint8_t index) const {
     }
 
     if (count > 0 && data_loc != ULONG_MAX) {
-        index++;
         const ble_hs_adv_field* field = reinterpret_cast<const ble_hs_adv_field*>(&m_payload[data_loc]);
-        if (field->length < index * BLE_HS_ADV_PUBLIC_TGT_ADDR_ENTRY_LEN) {
-            // In the case of more than one field of target addresses we need to adjust the index
-            index -= count - field->length / BLE_HS_ADV_PUBLIC_TGT_ADDR_ENTRY_LEN;
-        }
-        if (field->length > index * BLE_HS_ADV_PUBLIC_TGT_ADDR_ENTRY_LEN) {
-            return NimBLEAddress{field->value + (index - 1) * BLE_HS_ADV_PUBLIC_TGT_ADDR_ENTRY_LEN, field->type};
+        // count includes the addresses of the previous fields of this type, convert the index
+        // to the position of the address within this field.
+        index -= count - field->length / BLE_HS_ADV_PUBLIC_TGT_ADDR_ENTRY_LEN;
+        if (field->length > (index + 1) * BLE_HS_ADV_PUBLIC_TGT_ADDR_ENTRY_LEN) {
+            ble_addr_t addr{};
+            addr.type = field->type == BLE_HS_ADV_TYPE_PUBLIC_TGT_ADDR ? BLE_ADDR_PUBLIC : BLE_ADDR_RANDOM;
+            // The address is little endian in the advertisement, the same as ble_addr_t.
+            memcpy(addr.val, field->value + index * BLE_HS_ADV_PUBLIC_TGT_ADDR_ENTRY_LEN, sizeof(addr.val));
+            return NimBLEAddress{addr};
         }
     }
 
@@ -440,16 +443,12 @@ NimBLEUUID NimBLEAdvertisedDevice::getServiceUUID(uint8_t index) const {
     } while (type <= BLE_HS_ADV_TYPE_COMP_UUIDS128);
 
     if (uuid_bytes > 0) {
-        index++;
         const ble_hs_adv_field* field = reinterpret_cast<const ble_hs_adv_field*>(&m_payload[data_loc]);
-        // In the case of more than one field of service uuid's we need to adjust
-        // the index to account for the uuids of the previous fields.
-        if (field->length < index * uuid_bytes) {
-            index -= count - field->length / uuid_bytes;
-        }
-
-        if (field->length > uuid_bytes * index) {
-            return NimBLEUUID(field->value + uuid_bytes * (index - 1), uuid_bytes);
+        // count includes the uuids of the previous fields of this type, convert the index
+        // to the position of the uuid within this field.
+        index -= count - field->length / uuid_bytes;
+        if (field->length > uuid_bytes * (index + 1)) {
+            return NimBLEUUID(field->value + uuid_bytes * index, uuid_bytes);
         }
     }
 
