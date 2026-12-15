@@ -459,11 +459,13 @@ bool NimBLEAdvertisementData::setServices(bool complete, uint8_t size, const std
  */
 bool NimBLEAdvertisementData::setServiceData(const NimBLEUUID& uuid, const uint8_t* data, size_t length) {
     uint8_t uuidBytes = uuid.bitSize() / 8;
-    uint8_t sDataLen  = 2 + uuidBytes + length;
-    if (sDataLen > BLE_HS_ADV_MAX_SZ) {
+    // Check the length before narrowing it to uint8_t, otherwise a long value wraps around.
+    if (length > static_cast<size_t>(BLE_HS_ADV_MAX_SZ - 2 - uuidBytes)) {
         NIMBLE_LOGE(LOG_TAG, "Service Data too long");
         return false;
     }
+
+    uint8_t sDataLen = 2 + uuidBytes + length;
 
     uint8_t type;
     switch (uuidBytes) {
