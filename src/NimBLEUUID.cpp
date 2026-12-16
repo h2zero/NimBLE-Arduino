@@ -260,7 +260,7 @@ NimBLEUUID NimBLEUUID::fromString(const std::string& uuid) {
  */
 const NimBLEUUID& NimBLEUUID::to128() {
     // If we either don't have a value or are already a 128 bit UUID, nothing further to do.
-    if (bitSize() != BLE_UUID_TYPE_128) {
+    if (bitSize() == BLE_UUID_TYPE_16 || bitSize() == BLE_UUID_TYPE_32) {
         uint32_t val = bitSize() == BLE_UUID_TYPE_16 ? *reinterpret_cast<const uint16_t*>(getValue())
                                                      : *reinterpret_cast<const uint32_t*>(getValue());
         memcpy(m_uuid.u128.value, &ble_base_uuid, sizeof(ble_base_uuid) - 4);
