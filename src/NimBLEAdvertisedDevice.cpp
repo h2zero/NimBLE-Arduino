@@ -226,8 +226,8 @@ std::string NimBLEAdvertisedDevice::getURI() const {
  * @return The data available under the type `type`.
  */
 std::string NimBLEAdvertisedDevice::getPayloadByType(uint16_t type, uint8_t index) const {
-    size_t data_loc;
-    if (findAdvField(type, index, &data_loc) > 0) {
+    size_t data_loc = ULONG_MAX;
+    if (findAdvField(type, index, &data_loc) > index && data_loc != ULONG_MAX) {
         const ble_hs_adv_field* field = reinterpret_cast<const ble_hs_adv_field*>(&m_payload[data_loc]);
         if (field->length > 1) {
             return std::string((char*)field->value, field->length - 1);
