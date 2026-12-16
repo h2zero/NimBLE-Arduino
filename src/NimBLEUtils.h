@@ -21,6 +21,7 @@
 #include "nimconfig.h"
 #if CONFIG_BT_ENABLED
 
+# include <cstdint>
 # include <string>
 
 class NimBLEAddress;
