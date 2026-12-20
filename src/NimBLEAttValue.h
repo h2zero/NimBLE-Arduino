@@ -90,8 +90,7 @@ template <typename T, typename = void>
 struct Has_value_type : std::false_type {};
 
 template <typename T>
-struct Has_value_type<T, decltype(void(sizeof(typename T::value_type)))>
-    : std::true_type {};
+struct Has_value_type<T, decltype(void(sizeof(typename T::value_type)))> : std::true_type {};
 
 /**
  * @brief A specialized container class to hold BLE attribute values.
@@ -100,14 +99,25 @@ struct Has_value_type<T, decltype(void(sizeof(typename T::value_type)))>
  * many different container classes.
  */
 class NimBLEAttValue {
-    uint8_t* m_attr_value{};
-    uint16_t m_attr_max_len{};
-    uint16_t m_attr_len{};
-    uint16_t m_capacity{};
+    // Shared, never-freed buffer that m_attr_value points to when nothing is allocated (reset or allocation failure).
+    // Non-const and defined in the .cpp so it can be pointed at by a uint8_t* and odr-used before C++17.
+    static uint8_t EMPTY_VALUE;
+    uint8_t*       m_attr_value{&EMPTY_VALUE};
+    uint16_t       m_attr_max_len{};
+    uint16_t       m_attr_len{};
+    uint16_t       m_capacity{};
 # if MYNEWT_VAL(NIMBLE_CPP_ATT_VALUE_TIMESTAMP_ENABLED)
     time_t m_timestamp{};
 # endif
     bool deepCopy(const NimBLEAttValue& source);
+
+    // The heap buffer owned by this object, or nullptr if m_attr_value points at EMPTY_VALUE.
+    uint8_t* ownedBuffer() const { return m_attr_value == &EMPTY_VALUE ? nullptr : m_attr_value; }
+
+    // Clamp so a large container size can't wrap when narrowed to uint16_t; the constructor then rejects it as > max_len.
+    static constexpr uint16_t clampLen(size_t len) {
+        return len > UINT16_MAX ? UINT16_MAX : static_cast<uint16_t>(len);
+    }
 
   public:
     class Lock {
@@ -175,7 +185,8 @@ class NimBLEAttValue {
      * @param[in] init_len The initial size in bytes.
      * @param[in] max_len The max size in bytes that the value can be.
      */
-    NimBLEAttValue(uint16_t init_len = MYNEWT_VAL(NIMBLE_CPP_ATT_VALUE_INIT_LENGTH), uint16_t max_len = BLE_ATT_ATTR_MAX_LEN);
+    NimBLEAttValue(uint16_t init_len = MYNEWT_VAL(NIMBLE_CPP_ATT_VALUE_INIT_LENGTH),
+                   uint16_t max_len  = BLE_ATT_ATTR_MAX_LEN);
 
     /**
      * @brief Construct with an initial value from a buffer.
@@ -191,7 +202,7 @@ class NimBLEAttValue {
      * @param[in] max_len The max size in bytes that the value can be.
      */
     NimBLEAttValue(const char* value, uint16_t max_len = BLE_ATT_ATTR_MAX_LEN)
-        : NimBLEAttValue((uint8_t*)value, (uint16_t)strlen(value), max_len) {}
+        : NimBLEAttValue(reinterpret_cast<const uint8_t*>(value), value ? clampLen(strlen(value)) : 0, max_len) {}
 
     /**
      * @brief Construct with an initializer list.
@@ -199,23 +210,23 @@ class NimBLEAttValue {
      * @param[in] max_len The max size in bytes that the value can be.
      */
     NimBLEAttValue(std::initializer_list<uint8_t> list, uint16_t max_len = BLE_ATT_ATTR_MAX_LEN)
-        : NimBLEAttValue(list.begin(), list.size(), max_len) {}
+        : NimBLEAttValue(list.begin(), clampLen(list.size()), max_len) {}
 
     /**
      * @brief Construct with an initial value from a std::string.
      * @param str A std::string containing to the initial value to set.
      * @param[in] max_len The max size in bytes that the value can be.
      */
-    NimBLEAttValue(const std::string str, uint16_t max_len = BLE_ATT_ATTR_MAX_LEN)
-        : NimBLEAttValue(reinterpret_cast<const uint8_t*>(&str[0]), str.length(), max_len) {}
+    NimBLEAttValue(const std::string& str, uint16_t max_len = BLE_ATT_ATTR_MAX_LEN)
+        : NimBLEAttValue(reinterpret_cast<const uint8_t*>(str.data()), clampLen(str.length()), max_len) {}
 
     /**
      * @brief Construct with an initial value from a std::vector<uint8_t>.
      * @param vec A std::vector<uint8_t> containing to the initial value to set.
      * @param[in] max_len The max size in bytes that the value can be.
      */
-    NimBLEAttValue(const std::vector<uint8_t> vec, uint16_t max_len = BLE_ATT_ATTR_MAX_LEN)
-        : NimBLEAttValue(&vec[0], vec.size(), max_len) {}
+    NimBLEAttValue(const std::vector<uint8_t>& vec, uint16_t max_len = BLE_ATT_ATTR_MAX_LEN)
+        : NimBLEAttValue(vec.data(), clampLen(vec.size()), max_len) {}
 
 # if NIMBLE_CPP_ARDUINO_STRING_AVAILABLE
     /**
@@ -223,12 +234,17 @@ class NimBLEAttValue {
      * @param str An Arduino String containing to the initial value to set.
      * @param[in] max_len The max size in bytes that the value can be.
      */
-    NimBLEAttValue(const String str, uint16_t max_len = BLE_ATT_ATTR_MAX_LEN)
-        : NimBLEAttValue(reinterpret_cast<const uint8_t*>(str.c_str()), str.length(), max_len) {}
+    NimBLEAttValue(const String& str, uint16_t max_len = BLE_ATT_ATTR_MAX_LEN)
+        : NimBLEAttValue(reinterpret_cast<const uint8_t*>(str.c_str()), clampLen(str.length()), max_len) {}
+
 # endif
 
     /** @brief Copy constructor */
-    NimBLEAttValue(const NimBLEAttValue& source) { deepCopy(source); }
+    NimBLEAttValue(const NimBLEAttValue& source) {
+        Lock lock;
+        m_attr_max_len = source.m_attr_max_len;
+        deepCopy(source);
+    }
 
     /** @brief Move constructor */
     NimBLEAttValue(NimBLEAttValue&& source) { *this = std::move(source); }
@@ -298,8 +314,11 @@ class NimBLEAttValue {
      * @param [in] len The length of the value in bytes, defaults to strlen(s).
      */
     bool setValue(const char* s, uint16_t len = 0) {
+        if (s == nullptr) {
+            return setValue(static_cast<const uint8_t*>(nullptr), len);
+        }
         if (len == 0) {
-            len = strlen(s);
+            len = clampLen(strlen(s));
         }
         return setValue(reinterpret_cast<const uint8_t*>(s), len);
     }
@@ -378,7 +397,7 @@ class NimBLEAttValue {
     typename std::enable_if<Has_c_str_length<T>::value && !Has_data_size<T>::value, bool>::type
 #  endif
     setValue(const T& s) {
-        return setValue(reinterpret_cast<const uint8_t*>(s.c_str()), s.length());
+        return setValue(reinterpret_cast<const uint8_t*>(s.c_str()), clampLen(s.length()));
     }
 
     /**
@@ -394,10 +413,7 @@ class NimBLEAttValue {
     typename std::enable_if<Has_data_size<T>::value && Has_value_type<T>::value, bool>::type
 #  endif
     setValue(const T& v) {
-        return setValue(
-            reinterpret_cast<const uint8_t*>(v.data()),
-            v.size() * sizeof(typename T::value_type)
-        );
+        return setValue(reinterpret_cast<const uint8_t*>(v.data()), clampLen(v.size() * sizeof(typename T::value_type)));
     }
 
     /**
@@ -412,7 +428,7 @@ class NimBLEAttValue {
     typename std::enable_if<Has_data_size<T>::value && !Has_value_type<T>::value, bool>::type
 #  endif
     setValue(const T& v) {
-        return setValue(reinterpret_cast<const uint8_t*>(v.data()), v.size());
+        return setValue(reinterpret_cast<const uint8_t*>(v.data()), clampLen(v.size()));
     }
 
 # else
@@ -425,12 +441,13 @@ class NimBLEAttValue {
     typename std::enable_if<!std::is_pointer<T>::value, bool>::type setValue(const T& s) {
         if constexpr (Has_data_size<T>::value) {
             if constexpr (Has_value_type<T>::value) {
-                return setValue(reinterpret_cast<const uint8_t*>(s.data()), s.size() * sizeof(typename T::value_type));
+                return setValue(reinterpret_cast<const uint8_t*>(s.data()),
+                                clampLen(s.size() * sizeof(typename T::value_type)));
             } else {
-                return setValue(reinterpret_cast<const uint8_t*>(s.data()), s.size());
+                return setValue(reinterpret_cast<const uint8_t*>(s.data()), clampLen(s.size()));
             }
         } else if constexpr (Has_c_str_length<T>::value) {
-            return setValue(reinterpret_cast<const uint8_t*>(s.c_str()), s.length());
+            return setValue(reinterpret_cast<const uint8_t*>(s.c_str()), clampLen(s.length()));
         } else if constexpr (std::is_array<T>::value && std::is_same<typename std::remove_extent<T>::type, char>::value) {
             return setValue(reinterpret_cast<const uint8_t*>(s), strnlen(s, sizeof(s)));
         } else {
@@ -492,14 +509,14 @@ class NimBLEAttValue {
         if (&source == this) {
             // append() may reallocate the buffer, so append from a copy of our own data
             std::vector<uint8_t> copy(m_attr_value, m_attr_value + m_attr_len);
-            return append(copy.data(), copy.size());
+            return append(copy.data(), clampLen(copy.size()));
         }
         return append(source.data(), source.size());
     }
 
     /** @brief Operator; Set the value from a std::string source. */
     NimBLEAttValue& operator=(const std::string& source) {
-        setValue(reinterpret_cast<const uint8_t*>(&source[0]), source.size());
+        setValue(reinterpret_cast<const uint8_t*>(source.data()), clampLen(source.size()));
         return *this;
     }
 
