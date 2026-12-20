@@ -185,14 +185,14 @@ class NimBLEScan {
     void clearWaitingList();
     void resetWaitingTimer();
 
-    NimBLEScanCallbacks*    m_pScanCallbacks;
-    ble_gap_disc_params     m_scanParams;
-    NimBLEScanResults       m_scanResults;
-    NimBLETaskData*         m_pTaskData;
+    NimBLEScanCallbacks*    m_pScanCallbacks{nullptr};
+    ble_gap_disc_params     m_scanParams{};
+    NimBLEScanResults       m_scanResults{};
+    NimBLETaskData*         m_pTaskData{nullptr};
     ble_npl_callout         m_srTimer{};
     bool                    m_srTimerInitialized{false};
     ble_npl_time_t          m_srTimeoutTicks{};
-    uint8_t                 m_maxResults;
+    uint8_t                 m_maxResults{0xFF};
     NimBLEAdvertisedDevice* m_pWaitingListHead{}; // head of linked list for devices awaiting scan responses
     NimBLEAdvertisedDevice* m_pWaitingListTail{}; // tail of linked list for FIFO ordering
 
