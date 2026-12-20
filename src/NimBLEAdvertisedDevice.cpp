@@ -328,21 +328,41 @@ std::string NimBLEAdvertisedDevice::getServiceData(uint8_t index) const {
  * @return The advertised service data or empty string if no data.
  */
 std::string NimBLEAdvertisedDevice::getServiceData(const NimBLEUUID& uuid) const {
-    uint8_t bytes;
-    uint8_t index      = 0;
-    size_t  data_loc   = findServiceData(index, &bytes);
-    size_t  pl_size    = m_payload.size() - 2;
     uint8_t uuid_bytes = uuid.bitSize() / 8;
+    uint8_t type;
+    switch (uuid_bytes) {
+        case 2:
+            type = BLE_HS_ADV_TYPE_SVC_DATA_UUID16;
+            break;
+        case 4:
+            type = BLE_HS_ADV_TYPE_SVC_DATA_UUID32;
+            break;
+        case 16:
+            type = BLE_HS_ADV_TYPE_SVC_DATA_UUID128;
+            break;
+        default:
+            return "";
+    }
 
-    while (data_loc < pl_size) {
-        const ble_hs_adv_field* field = reinterpret_cast<const ble_hs_adv_field*>(&m_payload[data_loc]);
-        if (bytes == uuid_bytes && NimBLEUUID(field->value, bytes) == uuid) {
-            const char* field_data = reinterpret_cast<const char*>(field->value + bytes);
-            return std::string(field_data, field->length - bytes - 1);
+    // Walk the payload once instead of looking up each service data field by a uint8_t index,
+    // which wraps around (and never ends) with more than 255 fields in extended advertising data.
+    size_t length = m_payload.size();
+    size_t data   = 0;
+    while (length > 2) {
+        const ble_hs_adv_field* field = reinterpret_cast<const ble_hs_adv_field*>(&m_payload[data]);
+        if (field->length >= length) {
+            break;
         }
 
-        index++;
-        data_loc = findServiceData(index, &bytes);
+        // The field must be long enough to hold the uuid, otherwise the uuid would be read from
+        // the following data and the remaining length would underflow.
+        if (field->type == type && field->length > uuid_bytes && NimBLEUUID(field->value, uuid_bytes) == uuid) {
+            const char* field_data = reinterpret_cast<const char*>(field->value + uuid_bytes);
+            return std::string(field_data, field->length - uuid_bytes - 1);
+        }
+
+        length -= 1 + field->length;
+        data   += 1 + field->length;
     }
 
     NIMBLE_LOGI(LOG_TAG, "No service data found");
@@ -359,7 +379,7 @@ NimBLEUUID NimBLEAdvertisedDevice::getServiceDataUUID(uint8_t index) const {
     size_t  data_loc = findServiceData(index, &bytes);
     if (data_loc != ULONG_MAX) {
         const ble_hs_adv_field* field = reinterpret_cast<const ble_hs_adv_field*>(&m_payload[data_loc]);
-        if (field->length >= bytes) {
+        if (field->length > bytes) {
             return NimBLEUUID(field->value, bytes);
         }
     }
