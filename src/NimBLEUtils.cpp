@@ -569,10 +569,17 @@ const char* NimBLEUtils::gapEventToString(uint8_t eventType) {
             return "BLE_GAP_EVENT_PATHLOSS_THRESHOLD";
         case BLE_GAP_EVENT_TRANSMIT_POWER: // 26
             return "BLE_GAP_EVENT_TRANSMIT_POWER";
+#   ifdef BLE_GAP_EVENT_PARING_COMPLETE
+        case BLE_GAP_EVENT_PARING_COMPLETE: // 27
+            return "BLE_GAP_EVENT_PAIRING_COMPLETE";
+#   elif defined(BLE_GAP_EVENT_PAIRING_COMPLETE)
         case BLE_GAP_EVENT_PAIRING_COMPLETE: // 27
             return "BLE_GAP_EVENT_PAIRING_COMPLETE";
+#   endif
+#   ifdef BLE_GAP_EVENT_SUBRATE_CHANGE
         case BLE_GAP_EVENT_SUBRATE_CHANGE: // 28
             return "BLE_GAP_EVENT_SUBRATE_CHANGE";
+#   endif
 #   ifdef BLE_GAP_EVENT_VS_HCI
         case BLE_GAP_EVENT_VS_HCI: // 29
             return "BLE_GAP_EVENT_VS_HCI";
