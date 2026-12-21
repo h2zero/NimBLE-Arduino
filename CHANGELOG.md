@@ -1,6 +1,24 @@
 # Changelog
 All notable changes to this project will be documented in this file.
 
+## [2.6.1] 2026-12-20
+
+## Fixed
+- Scan waiting-list timer race that could crash the NimBLE host task.
+- L2CAP send failures are now propagated without replaying partially sent SDUs.
+- Advertise-on-disconnect now guards configurations where broadcasting is disabled.
+- Service UUID and target address lookup across multiple advertisement fields.
+- Out-of-range manufacturer data lookups no longer return or read garbage.
+- `removeServiceUUID()` no longer removes or corrupts unrelated advertisement fields.
+- Overlong service data is rejected before an allocation-sized integer truncation can occur.
+- `NimBLEUUID::to128()` no longer dereferences a null pointer for an empty UUID.
+- Service data UUID lookup now validates field lengths and handles extended-advertisement field counts safely.
+- Fixed GCC 15 / ESP-IDF 6.x build errors for fixed-width types in Eddystone TLM and utility headers.
+
+## Changed
+- Existing Local Name fields are replaced when setting the advertised name.
+- `NimBLEStream::availableForWrite` now returns `int` to match the Arduino `Stream` API.
+
 ## [2.6.0] 2026-11-27
 
 ## Fixed
