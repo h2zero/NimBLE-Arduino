@@ -274,10 +274,15 @@ get_nvs_db_attribute(int obj_type, bool empty, void *value, int num_value)
             if (value) {
 #if MYNEWT_VAL(BLE_HOST_BASED_PRIVACY)
                 if (obj_type == BLE_STORE_OBJ_TYPE_PEER_DEV_REC) {
-                    err = get_nvs_matching_index(&p_dev_rec.peer_sec,
-                                                 &((struct ble_hs_dev_records *)value)->peer_sec,
-                                                 num_value,
-                                                 sizeof(struct ble_hs_peer_sec));
+                    struct ble_hs_dev_records *recs = value;
+                    err = -1;
+                    for (int j = 0; j < num_value; j++) {
+                        if (memcmp(&p_dev_rec.peer_sec, &recs[j].peer_sec,
+                                   sizeof(struct ble_hs_peer_sec)) == 0) {
+                            err = j;
+                            break;
+                        }
+                    }
                 } else
 #endif
                 {
