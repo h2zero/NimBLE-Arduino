@@ -314,7 +314,11 @@ bool NimBLEServer::start() {
     // resetGATT() registered the hidden services too; hide them again now that they have handles.
     for (const auto& svc : m_svcVec) {
         if (svc->getRemoved() == NIMBLE_ATT_REMOVE_HIDE) {
-            setServiceVisibility(svc->getHandle(), false);
+            rc = setServiceVisibility(svc->getHandle(), false);
+            if (rc != 0) {
+                NIMBLE_LOGE(LOG_TAG, "Failed to hide service; rc=%d, %s", rc, NimBLEUtils::returnCodeToString(rc));
+                return false;
+            }
         }
     }
 
@@ -947,7 +951,8 @@ void NimBLEServer::removeService(NimBLEService* service, bool deleteSvc) {
  * host task walks the same list to answer ATT requests; a caller on another task waits for the host.
  * @param [in] svcHandle The handle of the service.
  * @param [in] visible True to show the service, false to hide it.
- * @return 0 on success, BLE_HS_ENOENT if no service has that handle.
+ * @return 0 on success, BLE_HS_ENOENT if no service has that handle, BLE_HS_ENOMEM if the wait
+ * cannot be set up, BLE_HS_EOS if the host is stopping.
  */
 int NimBLEServer::setServiceVisibility(uint16_t svcHandle, bool visible) {
     // Before sync no peer can be connected, so nothing walks the list.
