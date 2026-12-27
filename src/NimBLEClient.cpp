@@ -73,8 +73,7 @@ NimBLEClient::NimBLEClient(const NimBLEAddress& peerAddress)
       m_connHandle{BLE_HS_CONN_HANDLE_NONE},
       m_terminateFailCount{0},
       m_asyncSecureAttempt{0},
-      m_connStatus{DISCONNECTED},
-      m_connectCallbackPending{false},
+      m_connecting{false},
       m_connectFailRetryCount{0},
 # if MYNEWT_VAL(BLE_EXT_ADV)
       m_phyMask{BLE_GAP_LE_PHY_1M_MASK | BLE_GAP_LE_PHY_2M_MASK | BLE_GAP_LE_PHY_CODED_MASK},
@@ -244,34 +243,45 @@ int NimBLEClient::startConnectionAttempt(const ble_addr_t* peerAddr) {
  */
 bool NimBLEClient::connect(const NimBLEAddress& address, bool deleteAttributes, bool asyncConnect, bool exchangeMTU) {
     NIMBLE_LOGD(LOG_TAG, ">> connect(%s)", address.toString().c_str());
-    NimBLEUtils::TaskData taskData(this);
+    NimBLEUtils::TaskData taskData(this, BLE_HS_ETIMEOUT);
     const ble_addr_t*     peerAddr = address.getBase();
     int                   rc       = 0;
 
-    if (!NimBLEDevice::m_synced) {
-        NIMBLE_LOGE(LOG_TAG, "Host not synced with controller.");
-        rc = BLE_HS_ENOTSYNCED;
-        goto error;
+    if (!NimBLEDevice::isInitialized()) {
+        NIMBLE_LOGE(LOG_TAG, "NimBLEDevice not initialized");
+        m_lastErr = BLE_HS_EOS;
+        if (m_config.deleteOnConnectFail) {
+            NimBLEDevice::deleteClient(this);
+        }
+        return false;
     }
 
-    if (m_connStatus != DISCONNECTED) {
+    ble_npl_hw_enter_critical();
+    if (m_connecting || m_connHandle != BLE_HS_CONN_HANDLE_NONE) {
+        ble_npl_hw_exit_critical(0);
         NIMBLE_LOGE(LOG_TAG, "Client not disconnected, cannot connect");
-        rc = BLE_HS_EREJECT;
-        goto error;
+        m_lastErr = BLE_HS_EREJECT;
+        return false;
     }
 
-    if (address.isNull()) {
-        NIMBLE_LOGE(LOG_TAG, "Invalid peer address; (NULL)");
+    if (!NimBLEDevice::m_synced) {
+        rc = BLE_HS_ENOTSYNCED;
+    } else if (address.isNull()) {
         rc = BLE_HS_EINVAL;
+    } else {
+        m_connecting            = true;
+        m_peerAddress           = address;
+        m_config.asyncConnect   = asyncConnect;
+        m_config.exchangeMTU    = exchangeMTU;
+        m_connectFailRetryCount = 0;
+        m_pTaskData             = asyncConnect ? nullptr : &taskData;
+    }
+    ble_npl_hw_exit_critical(0);
+
+    if (rc != 0) {
+        NIMBLE_LOGE(LOG_TAG, "%s", rc == BLE_HS_ENOTSYNCED ? "Host not synced with controller." : "Invalid peer address.");
         goto error;
     }
-
-    m_connStatus             = CONNECTING;
-    m_peerAddress            = address;
-    m_config.asyncConnect    = asyncConnect;
-    m_config.exchangeMTU     = exchangeMTU;
-    m_connectCallbackPending = false;
-    m_connectFailRetryCount  = 0;
 
     rc = startConnectionAttempt(peerAddr);
 
@@ -283,40 +293,53 @@ bool NimBLEClient::connect(const NimBLEAddress& address, bool deleteAttributes, 
         goto error;
     }
 
-    if (m_config.asyncConnect) {
+    if (asyncConnect) {
         return true;
     }
 
-    m_pTaskData = &taskData;
-
-    // Wait for the connect timeout time +retry time * retries for the connection to complete
+    // Wait for the connect timeout time + retry time * retries for the connection to complete
     if (!NimBLEUtils::taskWait(
             taskData,
             (m_connectTimeout + connIntervalToMs(m_connParams.itvl_max) * 7) * (m_config.connectFailRetries + 1U))) {
-        if (m_connStatus != CONNECTED) {
-            // if the controller doesn't cancel the connection at the timeout, cancel it here.
+        bool shouldWait = m_connHandle != BLE_HS_CONN_HANDLE_NONE;
+        if (!shouldWait) {
+            // Still initiating and controller didn't cancel at timeout; detach waiter and cancel
             NIMBLE_LOGE(LOG_TAG, "Connect timeout - cancelling");
-            ble_gap_conn_cancel();
-            taskData.m_flags = BLE_HS_ETIMEOUT;
+            if (ble_gap_conn_cancel() == 0) {
+                shouldWait = true;
+            } else {
+                ble_npl_hw_enter_critical();
+                shouldWait = m_connHandle != BLE_HS_CONN_HANDLE_NONE;
+                if (!shouldWait) {
+                    m_pTaskData = nullptr;
+                }
+                ble_npl_hw_exit_critical(0);
+            }
+        }
+        if (shouldWait) {
+            NimBLEUtils::taskWait(taskData, BLE_NPL_TIME_FOREVER);
         }
     }
 
-    m_pTaskData = nullptr;
-    rc          = taskData.m_flags;
-    if (rc != 0) {
-        NIMBLE_LOGE(LOG_TAG, "Connection failed; status=%d %s", rc, NimBLEUtils::returnCodeToString(rc));
-        goto error;
+    rc = taskData.m_flags;
+    if (rc == 0) {
+        // completeConnectEstablished() already cleared m_pTaskData before releasing the waiter;
+        // avoid touching `this` here in case onConnect() triggered deletion.
+        NIMBLE_LOGD(LOG_TAG, "<< connect()");
+        return true;
     }
 
-    NIMBLE_LOGD(LOG_TAG, "<< connect()");
-    return true;
+    NIMBLE_LOGE(LOG_TAG, "Connection failed; rc=%d %s", rc, NimBLEUtils::returnCodeToString(rc));
 
 error:
-    m_connStatus = DISCONNECTED;
-    m_lastErr    = rc;
+    ble_npl_callout_stop(&m_connectEstablishedTimer);
+    m_pTaskData  = nullptr;
+    m_connecting = false;
+    m_lastErr = rc;
     if (m_config.deleteOnConnectFail) {
         NimBLEDevice::deleteClient(this);
     }
+
     return false;
 } // connect
 
@@ -344,7 +367,15 @@ bool NimBLEClient::secureConnection(bool async) const {
     }
 
     NimBLEUtils::TaskData taskData(const_cast<NimBLEClient*>(this), BLE_HS_ENOTCONN);
-    m_pTaskData    = &taskData;
+    ble_npl_hw_enter_critical();
+    if (m_connHandle == BLE_HS_CONN_HANDLE_NONE) {
+        ble_npl_hw_exit_critical(0);
+        m_lastErr = BLE_HS_ENOTCONN;
+        return false;
+    }
+    m_pTaskData = &taskData;
+    ble_npl_hw_exit_critical(0);
+
     int retryCount = 1;
     do {
         if (NimBLEDevice::startSecurity(m_connHandle)) {
@@ -352,32 +383,38 @@ bool NimBLEClient::secureConnection(bool async) const {
         }
     } while (taskData.m_flags == BLE_HS_HCI_ERR(BLE_ERR_PINKEY_MISSING) && retryCount--);
 
-    m_pTaskData = nullptr;
+    ble_npl_hw_enter_critical();
+    m_pTaskData             = nullptr;
+    // flag indicating whether the client should be deleted after disconnect
+    const bool deleteClient = (m_connHandle == BLE_HS_CONN_HANDLE_NONE && !m_connecting && m_config.deleteOnDisconnect);
+    ble_npl_hw_exit_critical(0);
 
-    if (taskData.m_flags == 0) {
+    const bool success = (taskData.m_flags == 0);
+    if (!success) {
+        m_lastErr = taskData.m_flags;
+        NIMBLE_LOGE(LOG_TAG,
+                    "secureConnection: failed rc=%d %s",
+                    taskData.m_flags,
+                    NimBLEUtils::returnCodeToString(taskData.m_flags));
+    } else {
         NIMBLE_LOGD(LOG_TAG, "<< secureConnection: success");
-        return true;
     }
 
-    m_lastErr = taskData.m_flags;
-    NIMBLE_LOGE(LOG_TAG,
-                "secureConnection: failed rc=%d %s",
-                taskData.m_flags,
-                NimBLEUtils::returnCodeToString(taskData.m_flags));
-    return false;
+    if (deleteClient) {
+        NimBLEDevice::deleteClient(const_cast<NimBLEClient*>(this));
+    }
 
+    return success;
 } // secureConnection
 
 /**
  * @brief Disconnect from the peer.
  * @return True if the command was successfully sent.
  */
-bool NimBLEClient::disconnect(uint8_t reason) {
+bool NimBLEClient::disconnect(uint8_t reason) const {
     int rc = ble_gap_terminate(m_connHandle, reason);
     switch (rc) {
         case 0:
-            m_connStatus = DISCONNECTING;
-            return true;
         case BLE_HS_ENOTCONN:
         case BLE_HS_EALREADY:
         case BLE_HS_HCI_ERR(BLE_ERR_UNK_CONN_ID): // should not happen but just in case
@@ -391,7 +428,7 @@ bool NimBLEClient::disconnect(uint8_t reason) {
 
 /**
  * @brief Cancel an ongoing connection attempt.
- * @return True if the command was successfully sent.
+ * @return True if the command was successfully sent or no connection was in progress.
  */
 bool NimBLEClient::cancelConnect() const {
     int rc = ble_gap_conn_cancel();
@@ -603,7 +640,7 @@ NimBLEAddress NimBLEClient::getPeerAddress() const {
  * @return True if successful.
  */
 bool NimBLEClient::setPeerAddress(const NimBLEAddress& address) {
-    if (m_connStatus == CONNECTED || m_connStatus == CONNECTING) {
+    if (m_connecting || m_connHandle != BLE_HS_CONN_HANDLE_NONE) {
         NIMBLE_LOGE(LOG_TAG, "Cannot set peer address while connected/connecting");
         return false;
     }
@@ -617,7 +654,7 @@ bool NimBLEClient::setPeerAddress(const NimBLEAddress& address) {
  * @return The RSSI value or 0 if there was an error.
  */
 int NimBLEClient::getRssi() const {
-    if (m_connStatus != CONNECTED) {
+    if (!isConnected()) {
         NIMBLE_LOGE(LOG_TAG, "getRssi(): Not connected");
         return 0;
     }
@@ -760,7 +797,7 @@ bool NimBLEClient::discoverAttributes() {
  * @return true on success otherwise false if an error occurred
  */
 bool NimBLEClient::retrieveServices(const NimBLEUUID* uuidFilter) {
-    if (m_connStatus != CONNECTED) {
+    if (!isConnected()) {
         NIMBLE_LOGE(LOG_TAG, "Disconnected, could not retrieve services -aborting");
         return false;
     }
@@ -965,14 +1002,18 @@ void NimBLEClient::startConnectEstablishedTimer(uint16_t connInterval) {
 } // startConnectEstablishedTimer
 
 bool NimBLEClient::completeConnectEstablished() {
-    if (!m_connectCallbackPending) {
+    ble_npl_callout_stop(&m_connectEstablishedTimer);
+    ble_npl_hw_enter_critical();
+    if (!m_connecting) {
+        ble_npl_hw_exit_critical(0);
         return false;
     }
 
-    m_connectCallbackPending = false;
-    ble_npl_callout_stop(&m_connectEstablishedTimer);
+    m_connecting   = false;
     auto pTaskData = m_pTaskData; // save a copy in case something in the callback changes it
     m_pTaskData    = nullptr;     // clear before callback to prevent other handlers from releasing
+    ble_npl_hw_exit_critical(0);
+
     m_pCallbacks->onConnect(this);
 
     if (pTaskData != nullptr) {
@@ -984,7 +1025,7 @@ bool NimBLEClient::completeConnectEstablished() {
 
 void NimBLEClient::connectEstablishedTimerCb(struct ble_npl_event* event) {
     auto* pClient = static_cast<NimBLEClient*>(ble_npl_event_get_arg(event));
-    if (pClient == nullptr || pClient->m_connStatus != CONNECTED) {
+    if (pClient == nullptr || pClient->m_connHandle == BLE_HS_CONN_HANDLE_NONE) {
         return;
     }
 
@@ -1029,7 +1070,6 @@ int NimBLEClient::handleGapEvent(struct ble_gap_event* event, void* arg) {
                 return 0;
             }
 
-            pClient->m_connectCallbackPending = false;
             ble_npl_callout_stop(&pClient->m_connectEstablishedTimer);
 
             rc = event->disconnect.reason;
@@ -1052,17 +1092,23 @@ int NimBLEClient::handleGapEvent(struct ble_gap_event* event, void* arg) {
             pClient->m_terminateFailCount = 0;
             pClient->m_asyncSecureAttempt = 0;
 
-            // set this incase the client instance was changed due to incorrect event arg bug above
-            pTaskData = pClient->m_pTaskData;
-
             const int connEstablishFailReason = BLE_HS_HCI_ERR(BLE_ERR_CONN_ESTABLISHMENT);
+            bool      shouldRetry             = false;
+            uint8_t   retryCount              = 0;
+
+            ble_npl_hw_enter_critical();
             if (rc == connEstablishFailReason && pClient->m_connectFailRetryCount < pClient->m_config.connectFailRetries) {
                 pClient->m_connHandle = BLE_HS_CONN_HANDLE_NONE;
                 ++pClient->m_connectFailRetryCount;
-                pClient->m_connStatus = CONNECTING;
+                retryCount  = pClient->m_connectFailRetryCount;
+                shouldRetry = pClient->m_connecting;
+            }
+            ble_npl_hw_exit_critical(0);
+
+            if (shouldRetry) {
                 NIMBLE_LOGW(LOG_TAG,
                             "Connection establishment failed (0x3e), retry %u/%u",
-                            pClient->m_connectFailRetryCount,
+                            retryCount,
                             pClient->m_config.connectFailRetries);
 
                 const int retryRc = pClient->startConnectionAttempt(pClient->m_peerAddress.getBase());
@@ -1080,17 +1126,21 @@ int NimBLEClient::handleGapEvent(struct ble_gap_event* event, void* arg) {
                 pClient->m_pCallbacks->onDisconnect(pClient, rc);
             }
 
+            ble_npl_hw_enter_critical();
             pClient->m_connHandle = BLE_HS_CONN_HANDLE_NONE;
-            pClient->m_connStatus = DISCONNECTED;
+            pClient->m_connecting = false;
+            pTaskData             = pClient->m_pTaskData; // re-read in case client instance changed or taskData updated
 
-            if (pClient->m_config.deleteOnDisconnect ||
-                (rc == connEstablishFailReason && pClient->m_config.deleteOnConnectFail)) {
-                // If we are set to self delete on disconnect but we have a task waiting on the connection
-                // completion we will set the flag to delete on connect fail instead of deleting here
-                if (pTaskData != nullptr && rc == connEstablishFailReason) {
-                    pClient->m_config.deleteOnConnectFail = true;
-                    break;
-                }
+            bool shouldDelete = pClient->m_config.deleteOnDisconnect ||
+                                (rc == connEstablishFailReason && pClient->m_config.deleteOnConnectFail);
+            if (pTaskData != nullptr && shouldDelete) {
+                // Defer deletion to connect() so it doesn't use-after-free when taskWait() wakes up.
+                pClient->m_config.deleteOnConnectFail = true;
+                shouldDelete                          = false;
+            }
+            ble_npl_hw_exit_critical(0);
+
+            if (shouldDelete) {
                 NimBLEDevice::deleteClient(pClient);
             }
 
@@ -1098,21 +1148,24 @@ int NimBLEClient::handleGapEvent(struct ble_gap_event* event, void* arg) {
         } // BLE_GAP_EVENT_DISCONNECT
 
         case BLE_GAP_EVENT_CONNECT: {
-            // If we aren't waiting for this connection response we should drop the connection immediately.
-            if (pClient->m_connStatus != CONNECTING) {
-                ble_gap_terminate(event->connect.conn_handle, BLE_ERR_REM_USER_CONN_TERM);
-                return 0;
-            }
-
             rc = event->connect.status;
             if (rc == BLE_ERR_UNSUPP_REM_FEATURE) {
                 rc = 0; // Workaround: Ignore unsupported remote feature error as it is not a real error.
             }
 
             if (rc == 0) {
-                pClient->m_connStatus             = CONNECTED;
-                pClient->m_connHandle             = event->connect.conn_handle;
-                pClient->m_connectCallbackPending = true;
+                ble_npl_hw_enter_critical();
+                const bool connecting = pClient->m_connecting;
+                if (connecting) {
+                    pClient->m_connHandle = event->connect.conn_handle;
+                }
+                ble_npl_hw_exit_critical(0);
+
+                // If we aren't waiting for this connection response we should drop the connection immediately.
+                if (!connecting) {
+                    ble_gap_terminate(event->connect.conn_handle, BLE_ERR_REM_USER_CONN_TERM);
+                    return 0;
+                }
 
                 ble_gap_conn_desc desc;
                 if (ble_gap_conn_find(event->connect.conn_handle, &desc) == 0) {
@@ -1127,17 +1180,24 @@ int NimBLEClient::handleGapEvent(struct ble_gap_event* event, void* arg) {
                 // return as we may have a task waiting on the connection completion
                 // and will release it in the timer callback after the connection is fully established.
                 return 0;
-            } else {
-                pClient->m_connStatus             = DISCONNECTED;
-                pClient->m_connHandle             = BLE_HS_CONN_HANDLE_NONE;
-                pClient->m_connectCallbackPending = false;
-                ble_npl_callout_stop(&pClient->m_connectEstablishedTimer);
+            }
 
-                if (pClient->m_config.asyncConnect) {
-                    pClient->m_pCallbacks->onConnectFail(pClient, rc);
-                    if (pClient->m_config.deleteOnConnectFail) {
-                        NimBLEDevice::deleteClient(pClient);
-                    }
+            NIMBLE_LOGE(LOG_TAG, "Connection %s; rc=%d", rc == BLE_HS_EAPP ? "canceled" : "failed", rc);
+
+            ble_npl_callout_stop(&pClient->m_connectEstablishedTimer);
+
+            ble_npl_hw_enter_critical();
+            pClient->m_connecting = false;
+            pClient->m_connHandle = BLE_HS_CONN_HANDLE_NONE;
+            pTaskData             = pClient->m_pTaskData;
+            const bool isAsync    = pClient->m_config.asyncConnect;
+            const bool delOnFail  = pClient->m_config.deleteOnConnectFail;
+            ble_npl_hw_exit_critical(0);
+
+            if (isAsync) {
+                pClient->m_pCallbacks->onConnectFail(pClient, rc);
+                if (delOnFail || pClient->m_config.deleteOnConnectFail) {
+                    NimBLEDevice::deleteClient(pClient);
                 }
             }
 
@@ -1163,9 +1223,7 @@ int NimBLEClient::handleGapEvent(struct ble_gap_event* event, void* arg) {
                 return 0;
             }
 
-            if (pClient->completeConnectEstablished()) {
-                pTaskData = nullptr;
-            }
+            pClient->completeConnectEstablished();
 
             NIMBLE_LOGD(LOG_TAG, "Notify Received for handle: %d", event->notify_rx.attr_handle);
 
@@ -1212,9 +1270,7 @@ int NimBLEClient::handleGapEvent(struct ble_gap_event* event, void* arg) {
                 return 0;
             }
 
-            if (pClient->completeConnectEstablished()) {
-                pTaskData = nullptr;
-            }
+            pClient->completeConnectEstablished();
 
             NIMBLE_LOGD(LOG_TAG, "Peer requesting to update connection parameters");
             NIMBLE_LOGD(LOG_TAG,
@@ -1244,9 +1300,7 @@ int NimBLEClient::handleGapEvent(struct ble_gap_event* event, void* arg) {
                 return 0;
             }
 
-            if (pClient->completeConnectEstablished()) {
-                pTaskData = nullptr;
-            }
+            pClient->completeConnectEstablished();
 
             if (event->conn_update.status == 0) {
                 NIMBLE_LOGI(LOG_TAG, "Connection parameters updated.");
@@ -1295,19 +1349,15 @@ int NimBLEClient::handleGapEvent(struct ble_gap_event* event, void* arg) {
                 return 0;
             }
 
-            if (pClient->completeConnectEstablished()) {
-                pTaskData = nullptr;
-            }
+            pClient->completeConnectEstablished();
 
             NimBLEConnInfo peerInfo;
             rc = ble_gap_conn_find(event->identity_resolved.conn_handle, &peerInfo.m_desc);
-            if (rc != 0) {
-                rc = 0;
-                break;
+            if (rc == 0) {
+                pClient->m_pCallbacks->onIdentity(peerInfo);
             }
 
-            pClient->m_pCallbacks->onIdentity(peerInfo);
-            break;
+            return 0;
         } // BLE_GAP_EVENT_IDENTITY_RESOLVED
 
         case BLE_GAP_EVENT_PHY_UPDATE_COMPLETE: {
@@ -1315,9 +1365,7 @@ int NimBLEClient::handleGapEvent(struct ble_gap_event* event, void* arg) {
                 return 0;
             }
 
-            if (pClient->completeConnectEstablished()) {
-                pTaskData = nullptr;
-            }
+            pClient->completeConnectEstablished();
 
             NimBLEConnInfo peerInfo;
             rc = ble_gap_conn_find(event->phy_updated.conn_handle, &peerInfo.m_desc);
@@ -1334,14 +1382,11 @@ int NimBLEClient::handleGapEvent(struct ble_gap_event* event, void* arg) {
                 return 0;
             }
 
-            if (pClient->completeConnectEstablished()) {
-                pTaskData = nullptr;
-            }
+            pClient->completeConnectEstablished();
 
             NIMBLE_LOGI(LOG_TAG, "mtu update: mtu=%d", event->mtu.value);
             pClient->m_pCallbacks->onMTUChange(pClient, event->mtu.value);
-            rc = 0;
-            break;
+            return 0;
         } // BLE_GAP_EVENT_MTU
 
         case BLE_GAP_EVENT_PASSKEY_ACTION: {
@@ -1408,7 +1453,7 @@ int NimBLEClient::handleGapEvent(struct ble_gap_event* event, void* arg) {
  * @return True if we are connected and false if we are not connected.
  */
 bool NimBLEClient::isConnected() const {
-    return m_connStatus == CONNECTED;
+    return !m_connecting && m_connHandle != BLE_HS_CONN_HANDLE_NONE;
 } // isConnected
 
 /**

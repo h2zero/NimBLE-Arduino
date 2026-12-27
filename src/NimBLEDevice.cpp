@@ -362,28 +362,59 @@ bool NimBLEDevice::deleteClient(NimBLEClient* pClient) {
         return false;
     }
 
+    NimBLEClient* clientToDelete = nullptr;
+    uint16_t      connHandle     = BLE_HS_CONN_HANDLE_NONE;
+    bool          connecting     = false;
+    bool          hasTaskWaiter  = false;
+
+    ble_npl_hw_enter_critical();
     for (auto& clt : m_pClients) {
         if (clt == pClient) {
-            if (clt->m_connStatus == NimBLEClient::CONNECTED || clt->m_connStatus == NimBLEClient::DISCONNECTING) {
-                clt->m_config.deleteOnDisconnect = true;
-                if (!clt->disconnect()) {
-                    break;
-                }
-            } else if (pClient->m_connStatus == NimBLEClient::CONNECTING) {
-                clt->m_config.deleteOnConnectFail = true;
-                if (!clt->cancelConnect()) {
-                    break;
-                }
-            } else {
-                delete clt;
-                clt = nullptr;
-            }
+            clt->m_config.deleteOnDisconnect  = true;
+            clt->m_config.deleteOnConnectFail = true;
 
-            return true;
+            connHandle    = clt->m_connHandle;
+            connecting    = clt->m_connecting;
+            hasTaskWaiter = (clt->m_pTaskData != nullptr);
+
+            if (connHandle == BLE_HS_CONN_HANDLE_NONE && !connecting && !hasTaskWaiter) {
+                clientToDelete = clt;
+                clt            = nullptr;
+            }
+            break;
+        }
+    }
+    ble_npl_hw_exit_critical(0);
+
+    if (clientToDelete != nullptr) {
+        delete clientToDelete;
+        return true;
+    }
+
+    if (connHandle != BLE_HS_CONN_HANDLE_NONE) {
+        int rc = ble_gap_terminate(connHandle, BLE_ERR_REM_USER_CONN_TERM);
+        switch (rc) {
+            case 0:
+            case BLE_HS_ENOTCONN:
+            case BLE_HS_EALREADY:
+            case BLE_HS_HCI_ERR(BLE_ERR_UNK_CONN_ID):
+                return true;
+            default:
+                NIMBLE_LOGE(LOG_TAG, "ble_gap_terminate failed: rc=%d %s", rc, NimBLEUtils::returnCodeToString(rc));
+                return false;
         }
     }
 
-    return false;
+    if (connecting) {
+        int rc = ble_gap_conn_cancel();
+        if (rc != 0 && rc != BLE_HS_EALREADY) {
+            NIMBLE_LOGE(LOG_TAG, "ble_gap_conn_cancel failed: rc=%d %s", rc, NimBLEUtils::returnCodeToString(rc));
+            return false;
+        }
+        return true;
+    }
+
+    return hasTaskWaiter;
 } // deleteClient
 
 /**
@@ -437,7 +468,7 @@ NimBLEClient* NimBLEDevice::getClientByPeerAddress(const NimBLEAddress& addr) {
  */
 NimBLEClient* NimBLEDevice::getDisconnectedClient() {
     for (const auto clt : m_pClients) {
-        if (clt != nullptr && clt->m_connStatus == NimBLEClient::DISCONNECTED) {
+        if (clt != nullptr && !clt->m_connecting && clt->m_connHandle == BLE_HS_CONN_HANDLE_NONE) {
             return clt;
         }
     }
