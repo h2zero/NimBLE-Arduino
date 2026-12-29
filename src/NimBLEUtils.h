@@ -40,9 +40,14 @@ void nimble_cpp_assert(const char* file, unsigned line) __attribute((weak, noret
 #  define NIMBLE_CPP_DEBUG_ASSERT(cond) (void(0))
 # endif
 
+# ifdef USING_NIMBLE_ARDUINO_HEADERS
+#  include "nimble/nimble/include/nimble/nimble_npl.h"
+# else
+#  include "nimble/nimble_npl.h"
+# endif
+
 # include <cstdint>
 # include <string>
-# include <vector>
 # include <atomic>
 
 class NimBLEAddress;
@@ -52,11 +57,6 @@ struct ble_npl_sem;
  * @brief A BLE Utility class with methods for debugging and general purpose use.
  */
 class NimBLEUtils {
-    struct TaskSemEntry {
-        ble_npl_sem*      sem;
-        std::atomic<bool> inUse{false};
-    };
-
   public:
     /**
      * @brief A simple spinlock guard for atomic_flag.
@@ -78,23 +78,29 @@ class NimBLEUtils {
      */
     struct TaskData {
         TaskData(void* pInstance = nullptr, int flags = 0, void* buf = nullptr);
-        ~TaskData() = default;
+        ~TaskData()                          = default;
+        TaskData(const TaskData&)            = delete;
+        TaskData& operator=(const TaskData&) = delete;
+
         void*       m_pInstance{nullptr};
         mutable int m_flags{0};
         void*       m_pBuf{nullptr};
 
       private:
         friend class NimBLEUtils;
-        mutable TaskSemEntry* m_pSem{nullptr};
+        mutable ble_npl_sem       m_sem{};
+        mutable bool              m_hasSem{false};
+        mutable const TaskData*   m_pNext{nullptr};
+        mutable std::atomic<bool> m_released{false};
     };
 
-    static const char*   gapEventToString(uint8_t eventType);
-    static std::string   dataToHexString(const uint8_t* source, uint8_t length);
-    static const char*   advTypeToString(uint8_t advType);
-    static const char*   returnCodeToString(int rc);
-    static NimBLEAddress generateAddr(bool nrpa);
-    static bool          taskWait(const TaskData& taskData, uint32_t timeout);
-    static void          taskRelease(const TaskData& taskData, int rc = 0);
+    static const char*       gapEventToString(uint8_t eventType);
+    static std::string       dataToHexString(const uint8_t* source, uint8_t length);
+    static const char*       advTypeToString(uint8_t advType);
+    static const char*       returnCodeToString(int rc);
+    static NimBLEAddress     generateAddr(bool nrpa);
+    static bool              taskWait(const TaskData& taskData, uint32_t timeout);
+    static void              taskRelease(const TaskData& taskData, int rc = 0);
     static constexpr uint8_t hexToByte(char c) {
         if (c >= '0' && c <= '9') return c - '0';
         if (c >= 'a' && c <= 'f') return c - 'a' + 10;
@@ -104,10 +110,10 @@ class NimBLEUtils {
 
   private:
     friend class NimBLEDevice;
-    static void                       deinit();
-    static std::vector<TaskSemEntry*> m_taskSemEntries;
-    static std::atomic<int>           m_semUserCount;
-    static std::atomic_flag           m_taskSemLock;
+    static void deinit();
+
+    static std::atomic_flag m_taskSemLock;
+    static const TaskData*  m_pActiveTasks;
 };
 
 #endif // CONFIG_BT_NIMBLE_ENABLED
