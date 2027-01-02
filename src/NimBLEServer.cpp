@@ -394,11 +394,11 @@ bool NimBLEServer::disconnect(const NimBLEConnInfo& connInfo, uint8_t reason) co
  * @param [in] enable true == advertise, false == don't advertise.
  */
 void NimBLEServer::advertiseOnDisconnect(bool enable) {
-# if MYNEWT_VAL(BLE_ROLE_BROADCASTER)
+#  if MYNEWT_VAL(BLE_ROLE_BROADCASTER)
     m_advertiseOnDisconnect = enable;
-# else
+#  else
     (void)enable;
-# endif
+#  endif
 } // advertiseOnDisconnect
 # endif
 
@@ -564,7 +564,16 @@ int NimBLEServer::handleGapEvent(ble_gap_event* event, void* arg) {
 # if MYNEWT_VAL(BLE_ROLE_CENTRAL)
             if (pServer->m_pClient && pServer->m_pClient->m_connHandle == event->disconnect.conn.conn_handle) {
                 // If this was also the client make sure it's flagged as disconnected.
+                ble_npl_callout_stop(&pServer->m_pClient->m_connectEstablishedTimer);
+                ble_npl_hw_enter_critical();
+                auto pTaskData                   = pServer->m_pClient->m_pTaskData;
+                pServer->m_pClient->m_pTaskData  = nullptr;
                 pServer->m_pClient->m_connHandle = BLE_HS_CONN_HANDLE_NONE;
+                pServer->m_pClient->m_connecting = false;
+                ble_npl_hw_exit_critical(0);
+                if (pTaskData != nullptr) {
+                    NimBLEUtils::taskRelease(*pTaskData, event->disconnect.reason);
+                }
             }
 # endif
 
@@ -975,10 +984,10 @@ bool NimBLEServer::resetGATT() {
 # endif
     // esp-idf nimble clears the device name and
     // appearance during ble_gatts_reset()
-#ifndef CONFIG_USING_NIMBLE_COMPONENT
+# ifndef CONFIG_USING_NIMBLE_COMPONENT
     std::string name(ble_svc_gap_device_name());
-    uint16_t appearance = ble_svc_gap_device_appearance();
-#endif
+    uint16_t    appearance = ble_svc_gap_device_appearance();
+# endif
     // A refused reset leaves every attribute registered, so nothing may be freed below; the next
     // start() retries, since services stay marked changed.
     int rc = ble_gatts_reset();
@@ -994,10 +1003,10 @@ bool NimBLEServer::resetGATT() {
     // services below, so those take the low handles instead.
     auto initGapGattServices = [&]() {
         ble_svc_gap_init();
-#ifndef CONFIG_USING_NIMBLE_COMPONENT
+# ifndef CONFIG_USING_NIMBLE_COMPONENT
         ble_svc_gap_device_name_set(name.c_str());
         ble_svc_gap_device_appearance_set(appearance);
-#endif
+# endif
         ble_svc_gatt_init();
     };
 
@@ -1241,7 +1250,7 @@ NimBLEClient* NimBLEServer::getClient(const NimBLEConnInfo& connInfo) {
     m_pClient->deleteServices(); // Changed peer connection delete the database.
     m_pClient->m_peerAddress = connInfo.getAddress();
     m_pClient->m_connHandle  = connInfo.getConnHandle();
-    m_pClient->m_connStatus  = NimBLEClient::CONNECTED;
+    m_pClient->m_connecting  = false;
     return m_pClient;
 } // getClient
 

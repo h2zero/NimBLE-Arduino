@@ -61,9 +61,8 @@
 
 static const char* LOG_TAG = "NimBLEUtils";
 
-std::vector<NimBLEUtils::TaskSemEntry*> NimBLEUtils::m_taskSemEntries{};
-std::atomic<int>                        NimBLEUtils::m_semUserCount{0};
-std::atomic_flag                        NimBLEUtils::m_taskSemLock = ATOMIC_FLAG_INIT;
+std::atomic_flag             NimBLEUtils::m_taskSemLock = ATOMIC_FLAG_INIT;
+const NimBLEUtils::TaskData* NimBLEUtils::m_pActiveTasks{nullptr};
 
 /**
  * @brief Construct a NimBLEUtils::TaskData instance.
@@ -81,65 +80,84 @@ NimBLEUtils::TaskData::TaskData(void* pInstance, int flags, void* buf)
  * @return True if the task completed, false if the timeout was reached.
  */
 bool NimBLEUtils::taskWait(const TaskData& taskData, uint32_t timeout) {
-    m_semUserCount.fetch_add(1);
+    {
+        SpinGuard guard(m_taskSemLock);
+        if (taskData.m_released.load(std::memory_order_acquire)) {
+            taskData.m_released.store(false, std::memory_order_release);
+            return true;
+        }
 
-    if (!NimBLEDevice::isInitialized()) {
-        NIMBLE_LOGE(LOG_TAG, "NimBLE stack is not initialized");
-        taskData.m_flags = BLE_HS_EOS;
-        m_semUserCount.fetch_sub(1);
-        return false;
+        taskData.m_pNext = m_pActiveTasks;
+        m_pActiveTasks   = &taskData;
     }
 
-    ble_npl_time_t ticks;
-    if (timeout == BLE_NPL_TIME_FOREVER) {
-        ticks = BLE_NPL_TIME_FOREVER;
-    } else {
+    ble_npl_time_t ticks = BLE_NPL_TIME_FOREVER;
+    if (timeout != BLE_NPL_TIME_FOREVER) {
         ble_npl_time_ms_to_ticks(timeout, &ticks);
     }
 
-    taskData.m_pSem = nullptr;
-
-    // find a semaphore that is not currently in use, or create a new one
+    const bool hasSem = ble_npl_sem_init(&taskData.m_sem, 0) == BLE_NPL_OK;
+    bool       released;
     {
         SpinGuard guard(m_taskSemLock);
-        for (auto& entry : m_taskSemEntries) {
-            if (!entry->inUse.exchange(true, std::memory_order_acq_rel)) {
-                taskData.m_pSem = entry;
-                break;
-            }
-        }
+        released          = taskData.m_released.load(std::memory_order_acquire);
+        taskData.m_hasSem = hasSem && !released;
     }
 
-    if (taskData.m_pSem == nullptr) {
-        auto* sem = new ble_npl_sem{};
-        if (ble_npl_sem_init(sem, 0) != BLE_NPL_OK) {
-            NIMBLE_LOGE(LOG_TAG, "Failed to initialize semaphore for taskWait");
-            delete sem;
-            m_semUserCount.fetch_sub(1);
-            return false;
-        }
-
-        TaskSemEntry* entry = new TaskSemEntry;
-        entry->sem          = sem;
-        entry->inUse        = true;
+    auto unlinkTask = [&]() {
         {
             SpinGuard guard(m_taskSemLock);
-            m_taskSemEntries.push_back(entry);
+            taskData.m_hasSem = false;
         }
-        taskData.m_pSem = entry;
-    }
 
-    taskData.m_pSem->inUse.store(true);
-    m_semUserCount.fetch_sub(1);
-    NIMBLE_LOGD(LOG_TAG, "Task waiting with timeout %" PRIu32 "ms", timeout);
-    if (ble_npl_sem_pend(taskData.m_pSem->sem, ticks) == BLE_NPL_OK) {
-        taskData.m_pSem->inUse.store(false);
+        if (hasSem) {
+            ble_npl_sem_deinit(&taskData.m_sem);
+        }
+
+        {
+            SpinGuard        guard(m_taskSemLock);
+            const TaskData** curr = &m_pActiveTasks;
+            while (*curr != nullptr) {
+                if (*curr == &taskData) {
+                    *curr = taskData.m_pNext;
+                    break;
+                }
+                curr = &((*curr)->m_pNext);
+            }
+            taskData.m_pNext = nullptr;
+            taskData.m_released.store(false, std::memory_order_release);
+        }
+    };
+
+    if (released) {
+        unlinkTask();
         return true;
     }
 
-    NIMBLE_LOGE(LOG_TAG, "Task wait timed out after %" PRIu32 "ms", timeout);
-    taskData.m_pSem->inUse.store(false);
-    return false;
+    if (hasSem) {
+        NIMBLE_LOGD(LOG_TAG, "Task waiting with timeout %" PRIu32 "ms", timeout);
+        const bool ok = (ble_npl_sem_pend(&taskData.m_sem, ticks) == BLE_NPL_OK);
+        unlinkTask();
+        if (!ok) {
+            NIMBLE_LOGE(LOG_TAG, "Task wait timed out after %" PRIu32 "ms", timeout);
+        }
+        return ok;
+    }
+
+    NIMBLE_LOGW(LOG_TAG, "Failed to initialize semaphore for taskWait, polling");
+    const ble_npl_time_t startTicks = ble_npl_time_get();
+    const ble_npl_time_t delayTicks = std::max<ble_npl_time_t>(1, ble_npl_time_ms_to_ticks32(1));
+    while (!taskData.m_released.load(std::memory_order_acquire)) {
+        if (ticks != BLE_NPL_TIME_FOREVER && (ble_npl_time_get() - startTicks) >= ticks) {
+            unlinkTask();
+            NIMBLE_LOGE(LOG_TAG, "Task wait timed out after %" PRIu32 "ms", timeout);
+            return false;
+        }
+        ble_npl_time_delay(delayTicks);
+    }
+
+    unlinkTask();
+    return true;
 } // taskWait
 
 /**
@@ -148,15 +166,18 @@ bool NimBLEUtils::taskWait(const TaskData& taskData, uint32_t timeout) {
  * @param [in] flags A return value to set in the task data structure.
  */
 void NimBLEUtils::taskRelease(const TaskData& taskData, int flags) {
-    taskData.m_flags = flags;
-    if (taskData.m_pSem == nullptr) {
-        return;
+    ble_npl_error_t rc = BLE_NPL_OK;
+    {
+        SpinGuard guard(m_taskSemLock);
+        taskData.m_flags = flags;
+        taskData.m_released.store(true, std::memory_order_release);
+        if (taskData.m_hasSem) {
+            rc = ble_npl_sem_release(&taskData.m_sem);
+        }
     }
 
-    auto rc = ble_npl_sem_release(taskData.m_pSem->sem);
     if (rc != BLE_NPL_OK) {
         NIMBLE_LOGE(LOG_TAG, "Failed to release semaphore: rc=%d %s", rc, returnCodeToString(rc));
-        return;
     }
 } // taskRelease
 
@@ -165,26 +186,25 @@ void NimBLEUtils::taskRelease(const TaskData& taskData, int flags) {
  * @details This should be called when the NimBLE stack is deinitialized to clean up any resources used by waiting tasks.
  */
 void NimBLEUtils::deinit() {
-    // wait for any active users of the semaphore vector to finish
-    while (m_semUserCount.load() > 0) {
-        ble_npl_time_delay(1);
-    }
+    while (true) {
+        {
+            SpinGuard guard(m_taskSemLock);
+            if (m_pActiveTasks == nullptr) {
+                break;
+            }
 
-    for (auto entry : m_taskSemEntries) {
-        if (entry->inUse.load()) {
-            ble_npl_sem_release(entry->sem);
-            // wait for the pend to complete before deinitializing the semaphore
-            while (entry->inUse.load()) {
-                ble_npl_time_delay(1);
+            for (const TaskData* curr = m_pActiveTasks; curr != nullptr; curr = curr->m_pNext) {
+                if (!curr->m_released.exchange(true, std::memory_order_acq_rel)) {
+                    curr->m_flags = BLE_HS_EOS;
+                    if (curr->m_hasSem) {
+                        ble_npl_sem_release(&curr->m_sem);
+                    }
+                }
             }
         }
-
-        ble_npl_sem_deinit(entry->sem);
-        delete entry->sem;
-        delete entry;
+        ble_npl_time_delay(1);
     }
-    m_taskSemEntries.clear();
-}
+} // deinit
 
 /**
  * @brief Converts a return code from the NimBLE stack to a text string.

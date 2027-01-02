@@ -56,7 +56,7 @@ class NimBLEClient {
 # endif
     bool connect(const NimBLEAddress& address, bool deleteAttributes = true, bool asyncConnect = false, bool exchangeMTU = true);
     bool           connect(bool deleteAttributes = true, bool asyncConnect = false, bool exchangeMTU = true);
-    bool           disconnect(uint8_t reason = BLE_ERR_REM_USER_CONN_TERM);
+    bool           disconnect(uint8_t reason = BLE_ERR_REM_USER_CONN_TERM) const;
     bool           cancelConnect() const;
     void           setConnectRetries(uint8_t numRetries);
     void           setSelfDelete(bool deleteOnDisconnect, bool deleteOnConnectFail);
@@ -128,8 +128,6 @@ class NimBLEClient {
     void   setConfig(Config config);
 
   private:
-    enum ConnStatus : uint8_t { CONNECTED, DISCONNECTED, CONNECTING, DISCONNECTING };
-
     NimBLEClient(const NimBLEAddress& peerAddress);
     ~NimBLEClient();
     NimBLEClient(const NimBLEClient&)            = delete;
@@ -157,9 +155,8 @@ class NimBLEClient {
     uint8_t                           m_terminateFailCount;
     mutable uint8_t                   m_asyncSecureAttempt;
     Config                            m_config;
-    ConnStatus                        m_connStatus;
+    mutable bool                      m_connecting;
     ble_npl_callout                   m_connectEstablishedTimer{};
-    bool                              m_connectCallbackPending;
     uint8_t                           m_connectFailRetryCount;
 
 # if MYNEWT_VAL(BLE_EXT_ADV)
